@@ -161,6 +161,81 @@ def ring_is_usable(points: list[tuple[float, float]]) -> bool:
     return length > 0 and chord < 0.3 * length
 
 
+def ring_area_m2(latlons) -> float:
+    """
+    Flaeche eines geschlossenen Rings aus (lat, lon)-Punkten in m²
+    (oertliche Plattkarte um die Ringmitte, fuer kleine Gewaesser genau
+    genug). Weniger als drei Punkte = 0.
+    """
+
+    if len(latlons) < 3:
+        return 0.0
+
+    lat0 = sum(p[0] for p in latlons) / len(latlons)
+    kx = 111320.0 * math.cos(math.radians(lat0))
+    ky = 110540.0
+
+    xs = [p[1] * kx for p in latlons]
+    ys = [p[0] * ky for p in latlons]
+
+    total = 0.0
+    n = len(xs)
+    for i in range(n):
+        j = (i + 1) % n
+        total += xs[i] * ys[j] - xs[j] * ys[i]
+
+    return abs(total) / 2.0
+
+
+NAME_TAG_KEYS = ("official_name", "alt_name", "short_name", "loc_name")
+RIVER_AREA_WATER = frozenset({"river", "canal", "oxbow", "stream", "lock", "rapids"})
+
+
+def normalize_name_filter(name_filter) -> tuple[str, ...]:
+    """
+    "Donau, Kamp; Traisen" oder ["Donau", " kamp "] -> ("donau", "kamp", ...).
+    Leere Teile fallen weg, doppelte auch.
+    """
+
+    if not name_filter:
+        return ()
+
+    if isinstance(name_filter, str):
+        parts = name_filter.replace(";", ",").split(",")
+    else:
+        parts = list(name_filter)
+
+    result = []
+    for part in parts:
+        text = str(part).strip().lower()
+        if text and text not in result:
+            result.append(text)
+
+    return tuple(result)
+
+
+def name_matches(tags, names) -> bool:
+    """Enthält einer der Namen (name, name:de, official_name ...) einen der Teile?"""
+
+    if not names:
+        return True
+
+    for key, value in (tags or {}).items():
+        if key == "name" or key.startswith("name:") or key in NAME_TAG_KEYS:
+            text = str(value).lower()
+            if any(part in text for part in names):
+                return True
+
+    return False
+
+
+def is_river_area(tags) -> bool:
+    """Fluss-/Kanalfläche (natural=water + water=river, alte waterway=riverbank)."""
+
+    tags = tags or {}
+    return tags.get("water") in RIVER_AREA_WATER or tags.get("waterway") == "riverbank"
+
+
 def build_water_mask(
     osm: OSMData,
     selection,
@@ -168,6 +243,8 @@ def build_water_mask(
     h_px: int,
     waterway_width_px: int = 3,
     waterway_types: frozenset[str] | None = None,
+    min_area_m2: float = 0.0,
+    name_filter=None,
 ) -> np.ndarray:
     """
     Baut eine binäre Maske (True=Wasser) in derselben Auflösung wie das
@@ -178,6 +255,16 @@ def build_water_mask(
     Tags "waterway" (z.B. {"river", "canal"} - ohne Bäche/Gräben). None =
     alle Wasserwege. Wasserflächen (Seen, Teiche, breite Flüsse als
     Fläche) sind davon nicht betroffen.
+
+    min_area_m2: Wasserflächen (Seen, Teiche, Kiesgruben ...) mit weniger
+    echter Fläche werden ausgelassen. Bei Multipolygonen zählt die Summe
+    der äußeren Ringe minus Inseln. 0 = alle Flächen.
+
+    name_filter: Liste von Namensteilen (z. B. ["Donau", "Kamp"]). Dann
+    zählen nur Flüsse und Wasserflächen, deren OSM-Name einen davon enthält
+    (Groß-/Kleinschreibung egal). Unbenannte Flussflächen (water=river,
+    Uferflächen) bleiben, wenn sie einen ausgewählten Fluss berühren -
+    viele Flussflächen tragen in OSM keinen Namen. Leer/None = alle.
     """
 
     center_lat, center_lon = selection.center
@@ -189,6 +276,19 @@ def build_water_mask(
 
     def way_points(way):
         return node_points(way.nodes)
+
+    def node_latlons(node_ids):
+        result = []
+        for node_id in node_ids:
+            node = osm.nodes.get(node_id)
+            if node is not None:
+                result.append((node.lat, node.lon))
+        return result
+
+    def too_small(area_m2: float) -> bool:
+        return min_area_m2 > 0 and area_m2 < min_area_m2
+
+    names = normalize_name_filter(name_filter)
 
     def node_points(node_ids):
         points = []
@@ -203,10 +303,52 @@ def build_water_mask(
             )
         return points
 
+    # Bei Namensauswahl: Linien der ausgewählten Flüsse vorab, damit
+    # unbenannte Flussflächen daran erkannt werden können.
+    line_arr = None
+    if names:
+        line_img = Image.new("L", (w_px, h_px), 0)
+        line_draw = ImageDraw.Draw(line_img)
+        check_types = waterway_types if waterway_types else frozenset({"river", "canal"})
+        for way in OSMFilter.waterways(osm):
+            if way.tags.get("waterway") not in check_types or not name_matches(way.tags, names):
+                continue
+            points = way_points(way)
+            if len(points) >= 2:
+                line_draw.line(points, fill=255, width=max(3, waterway_width_px))
+        line_arr = np.array(line_img, dtype=bool)
+
+    def touches_line(rings) -> bool:
+        pts = [p for ring in rings for p in ring]
+        if line_arr is None or not pts:
+            return False
+        x0 = max(0, int(min(p[0] for p in pts)) - 1)
+        y0 = max(0, int(min(p[1] for p in pts)) - 1)
+        x1 = min(w_px, int(max(p[0] for p in pts)) + 2)
+        y1 = min(h_px, int(max(p[1] for p in pts)) + 2)
+        if x1 <= x0 or y1 <= y0:
+            return False
+        part = line_arr[y0:y1, x0:x1]
+        if not part.any():
+            return False
+        small = Image.new("L", (x1 - x0, y1 - y0), 0)
+        small_draw = ImageDraw.Draw(small)
+        for ring in rings:
+            if len(ring) >= 3:
+                small_draw.polygon([(x - x0, y - y0) for x, y in ring], fill=255)
+        return bool((np.array(small, dtype=bool) & part).any())
+
+    def keep_area(tags, rings) -> bool:
+        if not names or name_matches(tags, names):
+            return True
+        return is_river_area(tags) and touches_line(rings)
+
     # Eigenständige Wasserflächen (einfache geschlossene Polygone)
     for way in OSMFilter.water_ways(osm):
+        if too_small(ring_area_m2(node_latlons(way.nodes))):
+            continue
         points = way_points(way)
-        if ring_is_usable(points):
+        if ring_is_usable(points) and keep_area(way.tags, [points]):
             draw.polygon(points, fill=255)
 
     # Multipolygone: äußere Ringe füllen, innere Ringe (Inseln) wieder
@@ -225,12 +367,24 @@ def build_water_mask(
                 continue
             (inner_ways if member.role == "inner" else outer_ways).append(way)
 
-        for ring in assemble_rings([w.nodes for w in outer_ways]):
+        outer_rings = assemble_rings([w.nodes for w in outer_ways])
+        inner_rings = assemble_rings([w.nodes for w in inner_ways])
+
+        if min_area_m2 > 0:
+            area = sum(ring_area_m2(node_latlons(r)) for r in outer_rings)
+            area -= sum(ring_area_m2(node_latlons(r)) for r in inner_rings)
+            if too_small(area):
+                continue
+
+        if names and not keep_area(relation.tags, [node_points(r) for r in outer_rings]):
+            continue
+
+        for ring in outer_rings:
             points = node_points(ring)
             if ring_is_usable(points):
                 draw.polygon(points, fill=255)
 
-        for ring in assemble_rings([w.nodes for w in inner_ways]):
+        for ring in inner_rings:
             points = node_points(ring)
             if ring_is_usable(points):
                 draw.polygon(points, fill=0)
@@ -243,6 +397,9 @@ def build_water_mask(
             waterway_types is not None
             and way.tags.get("waterway") not in waterway_types
         ):
+            continue
+
+        if names and not name_matches(way.tags, names):
             continue
 
         points = way_points(way)
